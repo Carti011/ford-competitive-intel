@@ -22,7 +22,7 @@ class BaseScraper(ABC):
     """
 
     @abstractmethod
-    def coletar(self, model: str, version: str) -> Optional[dict]:
+    def coletar(self, modelo: str, versao: str) -> Optional[dict]:
         """
         Coleta e normaliza as especificações técnicas do site oficial da montadora.
 

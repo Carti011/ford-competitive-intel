@@ -31,7 +31,7 @@ def main():
     scraper = scraper_class()
 
     print(f"Buscando: {args.brand.upper()} {args.model.upper()} {args.version.upper()}")
-    resultado = scraper.coletar(model=args.model, version=args.version)
+    resultado = scraper.coletar(modelo=args.model, versao=args.version)
 
     if resultado is None:
         print("Erro: não foi possível coletar os dados.", file=sys.stderr)
