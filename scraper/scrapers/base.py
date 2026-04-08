@@ -6,8 +6,8 @@ Define o contrato que cada montadora deve implementar.
 import os
 from abc import ABC, abstractmethod
 from typing import Optional
-import psycopg2
-import psycopg2.extras
+import psycopg
+from psycopg.types.json import Jsonb
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -38,20 +38,15 @@ class BaseScraper(ABC):
 
     def salvar(self, dados: dict) -> None:
         """Persiste os dados coletados na tabela veiculos."""
-        conn = psycopg2.connect(os.environ["DATABASE_URL"])
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO veiculos (marca, modelo, versao, ano, preco_brl, url_fonte, especificacoes)
-                        VALUES (%(marca)s, %(modelo)s, %(versao)s, %(ano)s, %(preco_brl)s, %(url_fonte)s, %(especificacoes)s::jsonb)
-                        ON CONFLICT DO NOTHING
-                        """,
-                        {
-                            **dados,
-                            "especificacoes": psycopg2.extras.Json(dados["especificacoes"]),
-                        },
-                    )
-        finally:
-            conn.close()
+        with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+            conn.execute(
+                """
+                INSERT INTO veiculos (marca, modelo, versao, ano, preco_brl, url_fonte, especificacoes)
+                VALUES (%(marca)s, %(modelo)s, %(versao)s, %(ano)s, %(preco_brl)s, %(url_fonte)s, %(especificacoes)s)
+                ON CONFLICT DO NOTHING
+                """,
+                {
+                    **dados,
+                    "especificacoes": Jsonb(dados["especificacoes"]),
+                },
+            )
