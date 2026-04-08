@@ -1,0 +1,25 @@
+# Variáveis de ambiente — nunca commitar
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
+
+# macOS
+.DS_Store
+CLAUDE.md
+
+# IDEs
+.idea/
+.vscode/
+*.swp
