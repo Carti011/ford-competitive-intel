@@ -7,6 +7,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import Optional
 import psycopg2
+import psycopg2.extras
 from dotenv import load_dotenv
 
 load_dotenv()
