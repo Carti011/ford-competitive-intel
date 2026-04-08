@@ -67,12 +67,18 @@ class FordScraper(BaseScraper):
 
             especificacoes = {}
             if pdf_url:
-                resposta = pagina.request.get(pdf_url)
-                if resposta.ok:
-                    texto_pdf = extract_text(io.BytesIO(resposta.body()))
-                    especificacoes = self._parsear_pdf(texto_pdf)
-                else:
-                    print(f"Aviso: falha ao baixar PDF ({resposta.status}). Specs incompletas.")
+                # Navegação completa ao PDF — passa cookies e Referer corretamente
+                pdf_pagina = contexto.new_page()
+                try:
+                    resposta = pdf_pagina.goto(pdf_url, timeout=30000)
+                    if resposta and resposta.ok:
+                        texto_pdf = extract_text(io.BytesIO(resposta.body()))
+                        especificacoes = self._parsear_pdf(texto_pdf)
+                    else:
+                        status = resposta.status if resposta else "sem resposta"
+                        print(f"Aviso: falha ao baixar PDF ({status}). Specs incompletas.")
+                finally:
+                    pdf_pagina.close()
             else:
                 print("Aviso: PDF da ficha técnica não encontrado. Specs incompletas.")
 
@@ -91,9 +97,12 @@ class FordScraper(BaseScraper):
     def _extrair_preco(self, pagina) -> Optional[float]:
         """Extrai o preço exibido na barra de atributos do topo da página."""
         try:
-            locator = pagina.locator(".fds-attributes-bar__price").first
-            locator.wait_for(state="visible", timeout=10000)
-            texto = locator.inner_text()
+            # Tenta via JavaScript — funciona mesmo se o elemento não estiver "visível"
+            texto = pagina.evaluate(
+                "() => document.querySelector('.fds-attributes-bar__price')?.textContent"
+            )
+            if not texto:
+                return None
             # "R$ 499.000,00" → 499000.0
             limpo = re.sub(r"[^\d,]", "", texto).replace(".", "").replace(",", ".")
             return float(limpo) if limpo else None
