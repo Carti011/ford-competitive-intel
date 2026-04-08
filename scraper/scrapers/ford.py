@@ -22,6 +22,15 @@ VEICULOS = {
     ("ranger", "raptor"): "https://www.ford.com.br/picapes/ranger-raptor/",
 }
 
+# URLs dos PDFs de ficha técnica — fallback fixo quando o link não é encontrado
+# dinamicamente na página (o link fica dentro de um dropdown que requer interação)
+PDF_FICHAS_TECNICAS = {
+    ("ranger", "raptor"): (
+        "https://www.ford.com.br/content/dam/Ford/website-assets/latam/br"
+        "/nameplate/2025/ranger-raptor/pdf/fbr-ranger-raptor-ficha-tecnica.pdf"
+    ),
+}
+
 
 class FordScraper(BaseScraper):
     """
@@ -54,13 +63,16 @@ class FordScraper(BaseScraper):
                 pagina.goto(url, wait_until="domcontentloaded", timeout=30000)
 
             preco = self._extrair_preco(pagina)
-            pdf_url = self._localizar_pdf(pagina)
+            pdf_url = self._localizar_pdf(pagina) or PDF_FICHAS_TECNICAS.get(chave)
 
             especificacoes = {}
             if pdf_url:
                 resposta = pagina.request.get(pdf_url)
-                texto_pdf = extract_text(io.BytesIO(resposta.body()))
-                especificacoes = self._parsear_pdf(texto_pdf)
+                if resposta.ok:
+                    texto_pdf = extract_text(io.BytesIO(resposta.body()))
+                    especificacoes = self._parsear_pdf(texto_pdf)
+                else:
+                    print(f"Aviso: falha ao baixar PDF ({resposta.status}). Specs incompletas.")
             else:
                 print("Aviso: PDF da ficha técnica não encontrado. Specs incompletas.")
 
@@ -79,7 +91,9 @@ class FordScraper(BaseScraper):
     def _extrair_preco(self, pagina) -> Optional[float]:
         """Extrai o preço exibido na barra de atributos do topo da página."""
         try:
-            texto = pagina.locator(".fds-attributes-bar__price").first.inner_text(timeout=5000)
+            locator = pagina.locator(".fds-attributes-bar__price").first
+            locator.wait_for(state="visible", timeout=10000)
+            texto = locator.inner_text()
             # "R$ 499.000,00" → 499000.0
             limpo = re.sub(r"[^\d,]", "", texto).replace(".", "").replace(",", ".")
             return float(limpo) if limpo else None
