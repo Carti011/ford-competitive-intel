@@ -3,8 +3,8 @@ Ponto de entrada do scraper.
 
 Uso:
     python main.py --brand ford --model ranger --version raptor
-    python main.py --brand toyota --model hilux --version "gr sport"
-    python main.py --brand volkswagen --model amarok --version "v6"
+    python main.py --brand toyota --model hilux --version "gr-s"
+    python main.py --brand volkswagen --model amarok --version "v6 extreme"
 """
 
 import argparse
