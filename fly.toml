@@ -1,0 +1,23 @@
+# fly.toml — Ford FIAP 2026: Inteligência Competitiva Automotiva
+# Renomeie "ford-competitive-backend" para o nome do seu app no Fly.io
+
+app = "ford-competitive-intel"
+primary_region = "ams"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  memory = "1gb"
+  cpu_kind = "shared"
+  cpus = 1
