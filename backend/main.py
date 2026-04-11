@@ -22,9 +22,13 @@ from banco import conectar  # noqa: E402
 
 app = FastAPI(title="Ford FIAP — Inteligência Competitiva")
 
+_origens = ["http://localhost:5173"]
+if os.environ.get("FRONTEND_URL"):
+    _origens.append(os.environ["FRONTEND_URL"])
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=_origens,
     allow_methods=["*"],
     allow_headers=["*"],
 )
