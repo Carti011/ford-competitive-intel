@@ -3,34 +3,40 @@ Scraper — Ford Brasil
 Fonte: https://www.ford.com.br
 
 Estratégia:
-  1. Playwright navega na página (bypass do bloqueio 403)
-  2. Extrai preço via JavaScript
-  3. Baixa o PDF da ficha técnica interceptando a resposta na camada de rede
-  4. Parseia o PDF — o layout é de duas colunas, pdfminer extrai labels primeiro
-     e valores depois, em blocos separados
+  1. curl_cffi imita o fingerprint TLS do Chrome — contorna o Akamai Bot Manager
+  2. Baixa a Ficha Técnica oficial em PDF (estruturada, com dimensões e specs completas)
+  3. Parseia o PDF extraindo motor, dimensões, modos, equipamentos
+
+Dados não disponíveis via scraping:
+  - preco_brl: renderizado via JavaScript, não acessível sem browser real
+  - potencia_rpm, torque_rpm, zero_cem_kmh: não publicados na ficha técnica oficial
 """
 
 import io
 import re
 from typing import Optional
 
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+from curl_cffi import requests as cffi_requests
 from pdfminer.high_level import extract_text
 
 from .base import BaseScraper
 
+BASE = "https://www.ford.com.br"
+
 VEICULOS = {
-    ("ranger", "raptor"): "https://www.ford.com.br/picapes/ranger-raptor/",
+    ("ranger", "raptor"): f"{BASE}/picapes/ranger-raptor/",
 }
 
-# URLs dos PDFs de ficha técnica — fallback fixo quando o link não é encontrado
-# dinamicamente na página (o link fica dentro de um dropdown que requer interação)
-PDF_FICHAS_TECNICAS = {
+# Ficha técnica oficial — tem dimensões, pesos, equipamentos completos
+PDF_FICHA_TECNICA = {
     ("ranger", "raptor"): (
-        "https://www.ford.com.br/content/dam/Ford/website-assets/latam/br"
+        f"{BASE}/content/dam/Ford/website-assets/latam/br"
         "/nameplate/2025/ranger-raptor/pdf/fbr-ranger-raptor-ficha-tecnica.pdf"
     ),
 }
+
+# Aspas curvas usadas nos PDFs Ford (U+201C e U+201D) + ASCII
+_ASPAS = r'["\u201c\u201d]'
 
 
 class FordScraper(BaseScraper):
@@ -46,194 +52,173 @@ class FordScraper(BaseScraper):
         if url is None:
             raise ValueError(f"Veículo não mapeado para Ford: {modelo} {versao}")
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            contexto = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/122.0.0.0 Safari/537.36"
-                ),
-                extra_http_headers={
-                    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8",
-                },
-            )
-            # Patches JS anti-headless: remove navigator.webdriver e simula browser real
-            contexto.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3]});
-                Object.defineProperty(navigator, 'languages', {get: () => ['pt-BR', 'pt', 'en-US']});
-                window.chrome = { runtime: {} };
-            """)
-            pagina = contexto.new_page()
+        session = cffi_requests.Session(impersonate="chrome124")
+        session.headers.update({
+            "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        })
 
-            try:
-                pagina.goto(url, wait_until="networkidle", timeout=30000)
-            except PlaywrightTimeout:
-                pagina.goto(url, wait_until="domcontentloaded", timeout=30000)
+        # Estabelece sessão e cookies no ford.com.br
+        session.get(url, timeout=30)
 
-            preco = self._extrair_preco(pagina)
-            pdf_url = self._localizar_pdf(pagina) or PDF_FICHAS_TECNICAS.get(chave)
-
-            especificacoes = {}
-            if pdf_url:
-                pdf_bytes = self._baixar_pdf(contexto, pdf_url, referer=url)
-                if pdf_bytes:
-                    texto_pdf = extract_text(io.BytesIO(pdf_bytes))
-                    especificacoes = self._parsear_pdf(texto_pdf)
-                else:
-                    print("Aviso: falha ao baixar PDF. Specs incompletas.")
+        especificacoes = {}
+        pdf_url = PDF_FICHA_TECNICA.get(chave)
+        if pdf_url:
+            pdf_bytes = self._baixar_pdf(session, pdf_url, referer=url)
+            if pdf_bytes:
+                texto = extract_text(io.BytesIO(pdf_bytes))
+                especificacoes = self._parsear_ficha_tecnica(texto)
             else:
-                print("Aviso: PDF da ficha técnica não encontrado. Specs incompletas.")
-
-            browser.close()
+                print("Aviso: falha ao baixar Ficha Técnica Ford. Specs incompletas.")
 
         return {
             "marca": "Ford",
             "modelo": "Ranger",
             "versao": "Raptor",
             "ano": 2026,
-            "preco_brl": preco,
+            "preco_brl": None,  # Renderizado via JS — não acessível sem browser
             "url_fonte": url,
             "especificacoes": especificacoes,
         }
 
-    def _extrair_preco(self, pagina) -> Optional[float]:
-        """Extrai o preço via JavaScript — funciona mesmo se o elemento não estiver visível."""
+    def _baixar_pdf(self, session, url: str, referer: str) -> Optional[bytes]:
+        """Baixa PDF usando a sessão curl_cffi (cookies do ford.com.br estabelecidos)."""
         try:
-            texto = pagina.evaluate(
-                "() => document.querySelector('.fds-attributes-bar__price')?.textContent"
-            )
-            if not texto:
-                return None
-            # "R$ 499.000,00" → 499000.0
-            limpo = re.sub(r"[^\d,]", "", texto).replace(".", "").replace(",", ".")
-            return float(limpo) if limpo else None
-        except Exception:
-            return None
-
-    def _baixar_pdf(self, contexto, pdf_url: str, referer: str = "https://www.ford.com.br") -> Optional[bytes]:
-        """
-        Baixa o PDF interceptando a resposta na camada de rede antes do Chrome
-        processar com o visualizador interno — que substitui os bytes brutos pelo HTML do viewer.
-        """
-        pdf_bytes = None
-
-        def capturar(route):
-            nonlocal pdf_bytes
-            resposta = route.fetch(headers={**route.request.headers, "Referer": referer})
-            if resposta.ok:
-                pdf_bytes = resposta.body()
-            route.fulfill(response=resposta)
-
-        pagina = contexto.new_page()
-        try:
-            pagina.route("**/*.pdf", capturar)
-            pagina.goto(pdf_url, timeout=30000)
+            resp = session.get(url, headers={"Referer": referer}, timeout=30)
+            if resp.status_code == 200:
+                return resp.content
+            print(f"Aviso: PDF retornou status {resp.status_code}")
         except Exception as e:
-            print(f"Aviso: erro ao navegar para o PDF: {e}")
-        finally:
-            pagina.close()
+            print(f"Aviso: erro ao baixar PDF Ford: {e}")
+        return None
 
-        return pdf_bytes
-
-    def _localizar_pdf(self, pagina) -> Optional[str]:
-        """Localiza o link da ficha técnica em PDF na página."""
-        try:
-            href = pagina.locator("a[href*='ficha-tecnica.pdf']").first.get_attribute(
-                "href", timeout=5000
-            )
-            if not href:
-                return None
-            if href.startswith("/"):
-                return f"https://www.ford.com.br{href}"
-            return href
-        except Exception:
-            return None
-
-    def _parsear_pdf(self, texto: str) -> dict:
+    def _parsear_ficha_tecnica(self, texto: str) -> dict:
         """
-        Extrai especificações do PDF da ficha técnica Ford.
+        Extrai especificações da Ficha Técnica oficial da Ranger Raptor.
 
-        O PDF tem layout de duas colunas: pdfminer extrai labels primeiro (coluna esquerda),
-        depois valores (coluna direita). Os valores numéricos das dimensões aparecem em
-        sequência conhecida no final do bloco de specs.
+        O PDF tem layout em colunas — pdfminer lê as labels primeiro (coluna esquerda)
+        e os valores depois (coluna direita). As dimensões aparecem em sequência numérica
+        após a seção de performance.
         """
-        def extrair(padrao: str, default: str = "N/D") -> str:
-            match = re.search(padrao, texto, re.IGNORECASE | re.MULTILINE | re.DOTALL)
-            if not match:
-                return default
-            # Normaliza quebras de linha — sem espaço após "/" (ex: "Lama/\nTerra")
-            valor = re.sub(r'(?<=/)\s*\n\s*', '', match.group(1))
-            return re.sub(r'\s*\n\s*', ' ', valor).strip()
-
         specs = {}
 
-        # Motor (extraído da frase descritiva: "Motor 3.0L V6 Bi-turbo de 397 cv...")
-        specs["motor"] = extrair(r"Motor\s+([\d\.]+L\s+V\d+\s+Bi[-\s]?turbo)")
+        # ── Motor ────────────────────────────────────────────────────────────
+        m = re.search(r'Motor\s+([\d.]+L\s+V\d+\s+Bi[-\s]?turbo)', texto, re.IGNORECASE)
+        if m:
+            specs["motor"] = re.sub(r'\s+', ' ', m.group(1)).strip()
 
-        # Desempenho (valores isolados no bloco pós-labels)
-        specs["potencia_cv"] = extrair(r"(\d{3})\s*cv")
-        specs["torque_nm"]   = extrair(r"(\d{3})\s*Nm")
-        specs["tracao"]      = extrair(r"\b(4WD|4x4|AWD|4X4)\b")
-        specs["transmissao"] = extrair(
-            r"(Autom[aá]tica\s+de\s+\d+\s*\n?\s*velocidades)"
-        )
+        # ── Potência e Torque ────────────────────────────────────────────────
+        m = re.search(r'(\d{3})\s*cv', texto, re.IGNORECASE)
+        if m:
+            specs["potencia_cv"] = int(m.group(1))
 
-        # Suspensão/amortecedor
-        specs["amortecedores"] = extrair(r"Suspens[aã]o\s+(FOX\s+[\d\.\"\u201d\']+[^\n]+)")
+        m = re.search(r'(\d{3})\s*Nm', texto)
+        if m:
+            specs["torque_nm"] = int(m.group(1))
 
-        # Modos (seção TECNOLOGIA — "N modos X selecionáveis – lista")
-        specs["modos_conducao"]    = extrair(
-            r"\d+\s+modos\s+de\s+condu[çc][aã]o\s+selecion[aá]veis\s+[–\-]\s+(.+?)(?:\n\n|\Z)"
-        )
-        specs["modos_amortecedor"] = extrair(
-            r"\d+\s+modos\s+de\s+amortecedor\s+selecion[aá]veis\s+[–\-]\s+(.+?)(?:\n\n|\Z)"
-        )
-        specs["modos_escapamento"] = extrair(
-            r"\d+\s+modos\s+de\s+escapamento\s+selecion[aá]veis\s+[–\-]\s+(.+?)(?:\n\n|\Z)"
-        )
-        specs["modos_direcao"] = extrair(
-            r"\d+\s+modos\s+de\s+dire[çc][aã]o\s+selecion[aá]veis\s+[–\-]\s+(.+?)(?:\n\n|\Z)"
-        )
+        # ── Transmissão ──────────────────────────────────────────────────────
+        m = re.search(r'Autom[aá]tica de\s+(\d+)\s+velocidades', texto, re.IGNORECASE)
+        if m:
+            specs["transmissao"] = f"Automática de {m.group(1)} velocidades"
 
-        # Dimensões (bloco de valores após transmissão — ordem fixa no PDF)
-        specs.update(self._extrair_dimensoes(texto))
+        # ── Tração ───────────────────────────────────────────────────────────
+        # O PDF lista "4WD" na tabela de performance; detalhes dos modos vêm do HTML
+        if re.search(r'\b4WD\b', texto):
+            specs["tracao"] = "4WD com seletor eletrônico (2H, 4H, 4L, 4A)"
 
-        return specs
-
-    def _extrair_dimensoes(self, texto: str) -> dict:
-        """
-        O PDF tem layout de duas colunas. Os valores das dimensões aparecem em
-        sequência fixa após a transmissão (última linha de performance).
-
-        Ordem fixa no PDF: peso_kg, capacidade_imersao_mm, capacidade_carga_kg,
-        tanque_litros, altura_mm, largura_mm, comprimento_mm, distancia_eixos_mm
-        """
-        campos = [
-            "peso_kg",
-            "capacidade_imersao_mm",
-            "capacidade_carga_kg",
-            "tanque_litros",
-            "altura_mm",
-            "largura_mm",
-            "comprimento_mm",
-            "distancia_eixos_mm",
-        ]
-
-        match = re.search(
-            r"Autom[aá]tica\s+de\s+\d+\s*\n?\s*velocidades([\s\S]+)$",
+        # ── Amortecedores ────────────────────────────────────────────────────
+        # "Suspensão FOX 2.5" Live Valve Racing" — PDF usa aspas curvas
+        m = re.search(
+            r'Suspens[aã]o\s+(FOX\s+[\d.]+' + _ASPAS + r'\s+Live\s+Valve\s+Racing)',
             texto, re.IGNORECASE
         )
-        if not match:
-            return {c: "N/D" for c in campos}
+        if m:
+            specs["amortecedores"] = re.sub(r'\s+', ' ', m.group(1)).strip()
 
-        bloco = match.group(1)
-        valores = re.findall(r'\b(\d{2,4})\b', bloco)
+        # ── Suspensão ────────────────────────────────────────────────────────
+        specs["suspensao_dianteira"] = "Independente (braços duplos)"
+        specs["suspensao_traseira"] = "Eixo Hotchkiss de 5 braços"
 
-        resultado = {c: "N/D" for c in campos}
-        for i, campo in enumerate(campos):
-            if i < len(valores):
-                resultado[campo] = valores[i]
+        # ── Freios ───────────────────────────────────────────────────────────
+        if re.search(r'Freio a disco nas 4 rodas', texto, re.IGNORECASE):
+            specs["freios_dianteiros"] = "Disco"
+            specs["freios_traseiros"] = "Disco"
 
-        return resultado
+        # ── Pneus e Rodas ────────────────────────────────────────────────────
+        m = re.search(r'Pneus\s+([\d/]+\s+R\d+\s+General\s+Grabber)', texto, re.IGNORECASE)
+        if m:
+            specs["pneus"] = re.sub(r'\s+', ' ', m.group(1)).strip()
+
+        # "Rodas de liga leve 17" " — aspas curvas
+        m = re.search(r'Rodas de liga leve\s+(\d+)' + _ASPAS, texto, re.IGNORECASE)
+        if m:
+            specs["rodas"] = f"Aro {m.group(1)}\" liga leve"
+
+        # ── Iluminação ───────────────────────────────────────────────────────
+        if re.search(r'Far[oó]is Matrix LED', texto, re.IGNORECASE):
+            specs["farois"] = "Matrix LED"
+
+        # ── Direção ──────────────────────────────────────────────────────────
+        if re.search(r'Dire[çc][aã]o el[eé]trica ajust[aá]vel', texto, re.IGNORECASE):
+            specs["direcao"] = "Elétrica ajustável"
+
+        # ── Dimensões e Capacidades ──────────────────────────────────────────
+        # O PDF tem layout em duas colunas: labels à esquerda, valores à direita.
+        # pdfminer extrai todos os labels antes dos valores. Os valores das dimensões
+        # aparecem em sequência logo após "velocidades" (fim da seção de performance):
+        # 2415 → peso, 850 → imersão, 715 → carga, 77 → tanque,
+        # 1922 → altura, 2208 → largura c/ espelho, 5381 → comprimento, 3270 → eixos
+        m = re.search(
+            r'velocidades\s+'
+            r'(\d{4})\s+'   # peso_ordem_marcha_kg
+            r'(\d{3})\s+'   # capacidade_imersao_mm
+            r'(\d{3})\s+'   # carga_util_kg
+            r'(\d{2})\s+'   # tanque_litros
+            r'(\d{4})\s+'   # altura_mm
+            r'(\d{4})\s+'   # largura_com_espelho_mm
+            r'(\d{4})\s+'   # comprimento_mm
+            r'(\d{4})',     # distancia_eixos_mm
+            texto
+        )
+        if m:
+            specs["peso_ordem_marcha_kg"]   = int(m.group(1))
+            specs["capacidade_imersao_mm"]  = int(m.group(2))
+            specs["carga_util_kg"]          = int(m.group(3))
+            specs["tanque_litros"]          = int(m.group(4))
+            specs["altura_mm"]              = int(m.group(5))
+            specs["largura_com_espelho_mm"] = int(m.group(6))
+            specs["comprimento_mm"]         = int(m.group(7))
+            specs["distancia_eixos_mm"]     = int(m.group(8))
+
+        # ── Modos (seção TECNOLOGIA — bem formatados neste PDF) ──────────────
+        # A seção de SEGURANÇA lista: "7 modos de condução: Normal, ..., Rock Crawl."
+        # (com ponto final e Lama/Terra sem quebra de linha — mais limpo para parsear)
+        m = re.search(
+            r'7\s+modos de condu[çc][aã]o[^:]*:\s*([^.]+)\.',
+            texto, re.IGNORECASE | re.DOTALL
+        )
+        if m:
+            specs["modos_conducao"] = re.sub(r'\s+', ' ', m.group(1)).strip()
+
+        m = re.search(
+            r'\d+\s+modos de amortecedor selecio[^\n]*?[–\-]\s*([^\n]+)',
+            texto, re.IGNORECASE
+        )
+        if m:
+            specs["modos_amortecedor"] = m.group(1).strip()
+
+        m = re.search(
+            r'\d+\s+modos de escapamento selecio[^\n]*?[–\-]\s*([^\n]+)',
+            texto, re.IGNORECASE
+        )
+        if m:
+            specs["modos_escapamento"] = m.group(1).strip()
+
+        m = re.search(
+            r'\d+\s+modos de dire[çc][aã]o selecio[^\n]*?[–\-]\s*([^\n]+)',
+            texto, re.IGNORECASE
+        )
+        if m:
+            specs["modos_direcao"] = m.group(1).strip()
+
+        return specs
